@@ -1,0 +1,15 @@
+# Runtime state and logs — ignored.
+state.json
+logs/
+*.log
+
+# Secrets — config.example.json is the template, config.json has real token.
+config.json
+
+# Python housekeeping
+__pycache__/
+*.pyc
+.venv/
+
+# macOS
+.DS_Store

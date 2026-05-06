@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Claude Code Telegram bridge launchd agent.
+  Install: run launchd/install.sh (renders __PLACEHOLDERS__ into
+  ~/Library/LaunchAgents and loads the job).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.zacharybyte.tg-claude-code-bridge</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__PROJECT_DIR__/tg_claude_code_bridge.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__PROJECT_DIR__</string>
+
+    <!--
+      launchd does NOT inherit shell env. PATH is needed so the bridge can
+      find `claude`. We don't need to set HTTPS_PROXY here because the
+      bridge reads it from config.json.
+    -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>TG_CLAUDE_CODE_CONFIG</key>
+        <string>__PROJECT_DIR__/config.json</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>__PROJECT_DIR__/logs/launchd.out</string>
+
+    <key>StandardErrorPath</key>
+    <string>__PROJECT_DIR__/logs/launchd.err</string>
+</dict>
+</plist>

@@ -1,0 +1,14 @@
+{
+  "bot_token": "PASTE_YOUR_BOT_TOKEN_FROM_BOTFATHER",
+
+  "allowed_user_ids": [
+    0
+  ],
+
+  "telegram_proxy": "http://127.0.0.1:7897",
+
+  "claude_binary": "claude",
+
+  "state_file": "./state.json",
+  "log_file": "./logs/bridge.log"
+}
