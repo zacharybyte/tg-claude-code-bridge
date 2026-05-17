@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
@@ -282,12 +282,54 @@ def run_claude(user_text: str, session_id: str | None) -> tuple[str, str | None,
 class ChatWorker(threading.Thread):
     """One worker per chat_id — serializes claude calls for that chat."""
 
-    def __init__(self, token: str, chat_id: int):
+    def __init__(
+        self,
+        token: str,
+        chat_id: int,
+        initial_session_id: str | None = None,
+        on_session_change: "Callable[[int, str | None], None] | None" = None,
+    ):
         super().__init__(daemon=True, name=f"chat-{chat_id}")
         self.token = token
         self.chat_id = chat_id
         self.q: queue.Queue[tuple[str, int] | None] = queue.Queue()
-        self.session_id: str | None = None
+        self.session_id: str | None = initial_session_id
+        # Callback fired whenever session_id changes (including reset → None),
+        # so the bridge can persist it across restarts.
+        self._on_session_change = on_session_change
+
+    def _set_session(self, sid: str | None) -> None:
+        if sid == self.session_id:
+            return
+        self.session_id = sid
+        if self._on_session_change is not None:
+            try:
+                self._on_session_change(self.chat_id, sid)
+            except Exception as e:
+                log(f"session-change callback failed for chat {self.chat_id}: {e}")
+
+    @staticmethod
+    def _is_resume_failure(reply: str) -> bool:
+        """Heuristic: did claude refuse --resume because the sid is gone?
+
+        We don't get a structured error from `claude -p`; the binary just
+        returns non-zero with a message on stderr (which we relay into reply).
+        Match a few known phrasings conservatively to avoid masking real
+        failures by silently retrying.
+        """
+        if not reply:
+            return False
+        low = reply.lower()
+        return any(
+            kw in low
+            for kw in (
+                "no conversation found",
+                "session not found",
+                "could not find session",
+                "unknown session",
+                "no such session",
+            )
+        )
 
     def run(self) -> None:
         # Outer guard: even if queue.get itself raises, or BaseException
@@ -321,7 +363,7 @@ class ChatWorker(threading.Thread):
     def _handle(self, text: str, msg_id: int) -> None:
         t = text.strip()
         if t in ("/reset", "/new"):
-            self.session_id = None
+            self._set_session(None)
             send_message(self.token, self.chat_id, "会话已重置,下一条消息开始新上下文。", reply_to=msg_id)
             return
         if t in ("/status", "/ping"):
@@ -333,8 +375,16 @@ class ChatWorker(threading.Thread):
         set_reaction(self.token, self.chat_id, msg_id, REACTION_WORKING)
 
         reply, new_sid, ok = run_claude(text, self.session_id)
+        # If --resume failed because the persisted session_id no longer exists
+        # on the local claude side (e.g. ~/.claude/projects/ pruned, or claude
+        # upgraded across an incompatible schema), retry once with a fresh
+        # session so the user doesn't get stuck on a permanently-broken sid.
+        if not ok and self.session_id is not None and self._is_resume_failure(reply):
+            log(f"resume failed for {self.session_id}, retrying with fresh session")
+            self._set_session(None)
+            reply, new_sid, ok = run_claude(text, None)
         if new_sid:
-            self.session_id = new_sid
+            self._set_session(new_sid)
 
         set_reaction(
             self.token,
@@ -353,14 +403,41 @@ class Bridge:
         self.token = CFG["bot_token"]
         self.allow = {int(x) for x in CFG["allowed_user_ids"]}
         self.state = load_state()
+        # Normalize chat_sessions key to str (json keys are strings on disk).
+        # Stored shape: {"chat_sessions": {"<chat_id>": "<claude_session_id>"}}
+        raw_sessions = self.state.get("chat_sessions") or {}
+        self.state["chat_sessions"] = {str(k): str(v) for k, v in raw_sessions.items() if v}
+        self._state_lock = threading.Lock()
         self.workers: dict[int, ChatWorker] = {}
         self.stop = threading.Event()
         log(f"allowlist: {sorted(self.allow)}")
+        if self.state["chat_sessions"]:
+            log(
+                f"restored {len(self.state['chat_sessions'])} session(s) "
+                f"from state: {list(self.state['chat_sessions'].keys())}"
+            )
+
+    def _on_session_change(self, chat_id: int, sid: str | None) -> None:
+        # Called from worker threads → guard with lock and atomically rewrite state.
+        with self._state_lock:
+            sessions = self.state.setdefault("chat_sessions", {})
+            key = str(chat_id)
+            if sid:
+                sessions[key] = sid
+            else:
+                sessions.pop(key, None)
+            save_state(self.state)
 
     def worker_for(self, chat_id: int) -> ChatWorker:
         w = self.workers.get(chat_id)
         if w is None or not w.is_alive():
-            w = ChatWorker(self.token, chat_id)
+            initial_sid = (self.state.get("chat_sessions") or {}).get(str(chat_id))
+            w = ChatWorker(
+                self.token,
+                chat_id,
+                initial_session_id=initial_sid,
+                on_session_change=self._on_session_change,
+            )
             w.start()
             self.workers[chat_id] = w
         return w
@@ -416,14 +493,16 @@ class Bridge:
                     self.state.get("offset", 0), int(upd["update_id"]) + 1
                 )
             if updates:
-                save_state(self.state)
+                with self._state_lock:
+                    save_state(self.state)
 
     def shutdown(self, *_: Any) -> None:
         log("shutdown requested")
         self.stop.set()
         for w in self.workers.values():
             w.q.put(None)
-        save_state(self.state)
+        with self._state_lock:
+            save_state(self.state)
 
 
 def main() -> None:
